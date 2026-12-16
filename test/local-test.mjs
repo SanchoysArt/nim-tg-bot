@@ -77,6 +77,7 @@ const tgCalls = () => calls.filter((c) => c.url.includes("telegram"));
   const raw = await res.text();
   assert(res.status === 200, "GET health -> 200");
   assert(raw.includes("nim-tg-bot"), "health отвечает сервисом");
+  assert(/"version": "1\.1\.0"/.test(raw), "health отдаёт версию сборки");
   assert(!/nvidia|nemotron|"model"/i.test(raw), "health не палит модель");
 }
 

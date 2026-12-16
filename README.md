@@ -132,7 +132,7 @@ npx wrangler dev
 Открой `WORKER_URL` в браузере — увидишь health-JSON (модель там намеренно не показывается):
 
 ```json
-{ "ok": true, "service": "nim-tg-bot", "webhook": "POST /" }
+{ "ok": true, "service": "nim-tg-bot", "version": "1.1.0", "webhook": "POST /" }
 ```
 
 Напиши боту `/start`, потом любой вопрос. Или из Termux:

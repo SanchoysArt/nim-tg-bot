@@ -11,6 +11,9 @@
 const NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b";
 const NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
 
+/** Версия сборки: видно в GET / — помогает понять, что именно задеплоено. */
+const BOT_VERSION = "1.1.0";
+
 const SYSTEM_PROMPT =
   "Ты — нейросеть, которая общается с пользователем в Telegram. " +
   "Отвечай кратко и по делу, на языке пользователя. " +
@@ -49,6 +52,7 @@ export default {
       return json({
         ok: true,
         service: "nim-tg-bot",
+        version: BOT_VERSION,
         webhook: url.pathname === "/" ? "POST /" : "POST " + url.pathname,
       });
     }
