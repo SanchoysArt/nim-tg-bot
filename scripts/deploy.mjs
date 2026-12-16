@@ -43,11 +43,11 @@ if (!token || !accountId) {
   fail("Нужны CLOUDFLARE_API_TOKEN и CLOUDFLARE_ACCOUNT_ID (env или .dev.vars)");
 }
 
-const { name, compatibilityDate } = await readWrangler();
+const { name, compatibilityDate, kvBindings } = await readWrangler();
 log(`Воркер: ${name} (compatibility_date ${compatibilityDate})`);
 
 log("1/3 Загружаю код...");
-const deployed = await deployCode({ token, accountId, name, compatibilityDate });
+const deployed = await deployCode({ token, accountId, name, compatibilityDate, kvBindings });
 log(`    ok: version ${deployed.id || "?"}, modified_on ${deployed.modified_on || "?"}`);
 
 if (!codeOnly) {
@@ -90,21 +90,36 @@ async function loadVars() {
   return vars;
 }
 
-/** name и compatibility_date берём из wrangler.toml, чтобы не дублировать. */
+/** name, compatibility_date и KV-биндинги берём из wrangler.toml, чтобы не дублировать. */
 async function readWrangler() {
   const raw = await readFile(path.join(ROOT, "wrangler.toml"), "utf8");
   const name = (raw.match(/^\s*name\s*=\s*"([^"]+)"/m) || [])[1];
   const compatibilityDate = (raw.match(/^\s*compatibility_date\s*=\s*"([^"]+)"/m) || [])[1];
   if (!name) fail("Не нашёл name в wrangler.toml");
-  return { name, compatibilityDate: compatibilityDate || "2025-01-01" };
+
+  const kvBindings = [];
+  const blocks = raw.split("[[kv_namespaces]]").slice(1);
+  for (const block of blocks) {
+    const section = block.split(/^\s*\[/m)[0];
+    const binding = (section.match(/^\s*binding\s*=\s*"([^"]+)"/m) || [])[1];
+    const id = (section.match(/^\s*id\s*=\s*"([^"]+)"/m) || [])[1];
+    if (binding && id) kvBindings.push({ binding, id });
+  }
+
+  return { name, compatibilityDate: compatibilityDate || "2025-01-01", kvBindings };
 }
 
-async function deployCode({ token, accountId, name, compatibilityDate }) {
+async function deployCode({ token, accountId, name, compatibilityDate, kvBindings = [] }) {
   const code = await readFile(path.join(ROOT, "src/index.js"));
   const metadata = {
     main_module: "index.js",
     compatibility_date: compatibilityDate,
     observability: { enabled: true },
+    bindings: kvBindings.map((kv) => ({
+      type: "kv_namespace",
+      name: kv.binding,
+      namespace_id: kv.id,
+    })),
   };
   const { body, contentType } = multipart(
     { metadata: JSON.stringify(metadata) },

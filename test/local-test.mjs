@@ -10,6 +10,24 @@ let nim500Once = false;
 
 const LONG_ANSWER = "a".repeat(3999) + "😀" + "b".repeat(2000);
 
+// Фейковый KV: та же семантика get(key, "json") / put(key, value, {expirationTtl}).
+const kvStore = new Map();
+const kvPuts = [];
+const kv = {
+  async get(key, type) {
+    const value = kvStore.get(key);
+    if (value === undefined) return null;
+    return type === "json" ? JSON.parse(value) : value;
+  },
+  async put(key, value, options) {
+    kvPuts.push({ key, options });
+    kvStore.set(key, String(value));
+  },
+  async delete(key) {
+    kvStore.delete(key);
+  },
+};
+
 globalThis.fetch = async (url, init = {}) => {
   const u = String(url);
   const body = init.body ? JSON.parse(init.body) : null;
@@ -77,7 +95,7 @@ const tgCalls = () => calls.filter((c) => c.url.includes("telegram"));
   const raw = await res.text();
   assert(res.status === 200, "GET health -> 200");
   assert(raw.includes("nim-tg-bot"), "health отвечает сервисом");
-  assert(/"version": "1\.1\.0"/.test(raw), "health отдаёт версию сборки");
+  assert(/"version": "1\.2\.0"/.test(raw), "health отдаёт версию сборки");
   assert(!/nvidia|nemotron|"model"/i.test(raw), "health не палит модель");
 }
 
@@ -225,6 +243,69 @@ const tgCalls = () => calls.filter((c) => c.url.includes("telegram"));
   const tg = tgCalls();
   assert(!calls.some((c) => c.url.includes("nvidia")), "без ключа NIM не вызывается");
   assert(tg.length === 1 && /настроена/.test(tg[0].body.text), "без ключа бот сообщает о настройке");
+}
+
+// 12. История пишется в KV с TTL 6 часов
+{
+  const envKv = { ...env, BOT_KV: kv };
+  kvStore.clear();
+  kvPuts.length = 0;
+  calls.length = 0;
+  await worker.fetch(
+    new Request("https://example.workers.dev/", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ update_id: 9010, message: { chat: { id: 900 }, text: "первый в KV" } }),
+    }),
+    envKv,
+    ctx
+  );
+  await flush();
+  assert(kvStore.has("hist:900"), "история записана в KV");
+  assert(
+    kvPuts.some((p) => p.options && p.options.expirationTtl === 21600),
+    "у ключа KV есть TTL 6 часов"
+  );
+}
+
+// 13. Новый изолят (пустая память) поднимает историю из KV
+{
+  const envKv = { ...env, BOT_KV: kv };
+  const fresh = (await import("../src/index.js?fresh=1")).default;
+  calls.length = 0;
+  await fresh.fetch(
+    new Request("https://example.workers.dev/", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ update_id: 9011, message: { chat: { id: 900 }, text: "второй в KV" } }),
+    }),
+    envKv,
+    ctx
+  );
+  await flush();
+  const nim = nimCalls()[0];
+  assert(!!nim, "новый изолят вызвал NIM");
+  assert(nim.body.messages.some((m) => m.content === "первый в KV"), "история поднялась из KV");
+  assert(nim.body.messages.some((m) => m.role === "assistant"), "в истории есть ответ ассистента");
+}
+
+// 14. /reset чистит и память, и KV
+{
+  const envKv = { ...env, BOT_KV: kv };
+  calls.length = 0;
+  await worker.fetch(
+    new Request("https://example.workers.dev/", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ update_id: 9012, message: { chat: { id: 900 }, text: "/reset" } }),
+    }),
+    envKv,
+    ctx
+  );
+  await flush();
+  assert(!kvStore.has("hist:900"), "/reset удаляет историю из KV");
+  const tg = tgCalls()[0];
+  assert(!!tg && /чистого листа/.test(tg.body.text), "/reset отвечает пользователю");
 }
 
 globalThis.fetch = origFetch;

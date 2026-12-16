@@ -13,3 +13,10 @@ compatibility_date = "2025-01-01"
 
 [observability]
 enabled = true
+
+# История диалогов: переживает деплой и холодный старт.
+# Namespace создан через API; для нового аккаунта:
+#   npx wrangler kv namespace create BOT_KV
+[[kv_namespaces]]
+binding = "BOT_KV"
+id = "a5321582ca9c4b1cb942e9f73679ed11"

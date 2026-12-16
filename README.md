@@ -12,7 +12,7 @@ nvidia/nemotron-3.5-super-vl-120b-a12b
 
 - Отвечает на любые текстовые сообщения через NIM.
 - В общении с пользователем бот представляется просто **нейросетью** — без упоминаний NVIDIA, названий моделей и технических подробностей. Модель не палит и `GET /`.
-- Помнит контекст диалога: последние 20 сообщений, до 500 чатов, TTL 6 часов (в памяти изолята Worker'а).
+- Помнит контекст диалога: последние 20 сообщений, до 500 чатов, TTL 6 часов. История лежит в KV (`BOT_KV`), поэтому переживает деплой и холодный старт; без биндинга KV работает только память изолята.
 - Сообщения одного чата обрабатываются строго по очереди — история не перемешивается, дублей ответов нет.
 - Повторная доставка `update_id` от Telegram не приводит ко второму ответу.
 - Правки сообщений (`edited_message`) игнорируются, чтобы бот не отвечал на них заново.
@@ -51,6 +51,28 @@ test.sh               — проверка задеплоенного ворке
 
 `.dev.vars` в `.gitignore` — не коммить его.
 
+### KV для истории
+
+История диалогов хранится в KV-неймспейсе `BOT_KV` (секция `[[kv_namespaces]]` в `wrangler.toml`):
+
+```
+hist:<chat_id> -> { messages, updatedAt }, TTL 6 часов
+```
+
+Создать неймспейс и получить id:
+
+```bash
+npx wrangler kv namespace create BOT_KV
+# или через API:
+curl -X POST -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/storage/kv/namespaces" \
+  -d '{"title":"nim-tg-bot-history"}'
+```
+
+`id` впиши в `wrangler.toml` → `scripts/deploy.mjs` сам привяжет биндинг при деплое.
+Без биндинга бот работает, но помнит контекст только внутри изолята (теряется при деплое).
+
 ---
 
 ## Быстрый деплой через API (без wrangler)
@@ -68,7 +90,7 @@ node scripts/deploy.mjs
 
 Скрипт делает три шага:
 
-1. загружает `src/index.js` как модуль воркера (multipart PUT);
+1. загружает `src/index.js` как модуль воркера (multipart PUT) и привязывает KV-биндинг `BOT_KV` из `wrangler.toml`;
 2. обновляет секреты `TELEGRAM_BOT_TOKEN`, `NVIDIA_API_KEY`, `TELEGRAM_SECRET`;
 3. вызывает `setWebhook` с `secret_token` и `allowed_updates=["message"]`, затем печатает `getWebhookInfo`.
 
@@ -149,7 +171,7 @@ npx wrangler dev
 node test/local-test.mjs
 ```
 
-Покрыто: health без модели, вызов NIM с нужной моделью и `enable_thinking: false`, ответ в Telegram, команды, `secret_token`, дедупликация `update_id`, игнор `edited_message`, очередь сообщений одного чата, ретраи NIM `500` и Telegram `429`, нарезка длинного ответа без разрыва эмодзи, работа без ключа.
+Покрыто: health без модели и с версией сборки, вызов NIM с нужной моделью и `enable_thinking: false`, ответ в Telegram, команды, `secret_token`, дедупликация `update_id`, игнор `edited_message`, очередь сообщений одного чата, ретраи NIM `500` и Telegram `429`, нарезка длинного ответа без разрыва эмодзи, работа без ключа, запись истории в KV и восстановление её новым изолятом, очистка KV по `/reset`.
 
 ## Частые проблемы
 
@@ -158,5 +180,6 @@ node test/local-test.mjs
 - **`⚠️ Не задан NVIDIA_API_KEY`** — добавь секрет и передеплой.
 - **`⚠️ Что-то пошло не так`** — смотри логи: Workers → nim-tg-bot → **Logs**. Частые причины: `HTTP 401` (неверный ключ), `HTTP 404 model not found` (модель недоступна на аккаунте), `HTTP 429` (лимит).
 - **Бот молчит** — проверь `getWebhookInfo` (`last_error_message`) и Real-time logs воркера.
+- **Контекст сбрасывается после деплоя** — не привязан `BOT_KV`: проверь `[[kv_namespaces]]` в `wrangler.toml` и биндинг в настройках воркера.
 - **Ответ «Не получилось сформулировать ответ»** — модель вернула пустой `content`; thinking у нас выключен, так что чаще это лимит `max_tokens` или отказ модели. Повтори вопрос.
 - **Долгие ответы обрываются** — `ctx.waitUntil` живёт около 30 с после ответа Telegram, поэтому таймаут NIM стоит 25 с; при более медленном NIM ответ может не дойти.

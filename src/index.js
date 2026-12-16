@@ -12,7 +12,10 @@ const NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b";
 const NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
 
 /** Версия сборки: видно в GET / — помогает понять, что именно задеплоено. */
-const BOT_VERSION = "1.1.0";
+const BOT_VERSION = "1.2.0";
+
+const HISTORY_KEY_PREFIX = "hist:"; // ключ в KV: hist:<chat_id>
+const HISTORY_KV_TTL = 21600; // 6 часов — столько же, сколько TTL в памяти
 
 const SYSTEM_PROMPT =
   "Ты — нейросеть, которая общается с пользователем в Telegram. " +
@@ -132,6 +135,7 @@ async function handleMessage(env, chatId, msg, text) {
     }
     if (cmd === "/reset") {
       history.delete(chatId);
+      await deleteHistory(env, chatId);
       await sendMessage(env, chatId, "Начинаем с чистого листа ✅");
       return;
     }
@@ -147,7 +151,7 @@ async function handleMessage(env, chatId, msg, text) {
     return;
   }
 
-  const hist = getHistory(chatId);
+  const hist = await getHistory(env, chatId);
   const messages = [
     { role: "system", content: SYSTEM_PROMPT },
     ...hist,
@@ -172,7 +176,7 @@ async function handleMessage(env, chatId, msg, text) {
   hist.push({ role: "user", content: text });
   hist.push({ role: "assistant", content: answer });
   while (hist.length > MAX_HISTORY) hist.shift();
-  saveHistory(chatId, hist);
+  await saveHistory(env, chatId, hist);
 
   const chunks = splitMessage(answer, MAX_TG_LEN);
   for (let i = 0; i < chunks.length; i++) {
@@ -202,22 +206,65 @@ function rememberUpdate(id) {
   }
 }
 
-function getHistory(chatId) {
-  const entry = history.get(chatId);
-  if (!entry) return [];
-  if (Date.now() - entry.updatedAt > HISTORY_TTL_MS) {
-    history.delete(chatId);
+/**
+ * История: сначала память изолята (быстро), потом KV (переживает деплой и
+ * холодный старт). Без биндинга BOT_KV работает как раньше — только память.
+ */
+async function getHistory(env, chatId) {
+  const cached = history.get(chatId);
+  if (cached) {
+    if (Date.now() - cached.updatedAt > HISTORY_TTL_MS) {
+      history.delete(chatId);
+    } else {
+      // LRU: переставляем чат в конец Map, чтобы старые вытеснялись первыми.
+      history.delete(chatId);
+      history.set(chatId, cached);
+      return cached.messages;
+    }
+  }
+
+  if (!env.BOT_KV) return [];
+  try {
+    const stored = await env.BOT_KV.get(HISTORY_KEY_PREFIX + chatId, "json");
+    if (!stored || !Array.isArray(stored.messages)) return [];
+    const updatedAt = Number(stored.updatedAt) || 0;
+    if (Date.now() - updatedAt > HISTORY_TTL_MS) {
+      await deleteHistory(env, chatId);
+      return [];
+    }
+    saveMemory(chatId, stored.messages, updatedAt);
+    return stored.messages;
+  } catch (e) {
+    console.error("KV get failed:", e && e.message ? e.message : e);
     return [];
   }
-  // LRU: переставляем чат в конец Map, чтобы старые вытеснялись первыми.
-  history.delete(chatId);
-  history.set(chatId, entry);
-  return entry.messages;
 }
 
-function saveHistory(chatId, messages) {
+async function saveHistory(env, chatId, messages) {
+  const updatedAt = Date.now();
+  saveMemory(chatId, messages, updatedAt);
+  if (!env.BOT_KV) return;
+  try {
+    await env.BOT_KV.put(HISTORY_KEY_PREFIX + chatId, JSON.stringify({ messages, updatedAt }), {
+      expirationTtl: HISTORY_KV_TTL,
+    });
+  } catch (e) {
+    console.error("KV put failed:", e && e.message ? e.message : e);
+  }
+}
+
+async function deleteHistory(env, chatId) {
+  if (!env.BOT_KV) return;
+  try {
+    await env.BOT_KV.delete(HISTORY_KEY_PREFIX + chatId);
+  } catch (e) {
+    console.error("KV delete failed:", e && e.message ? e.message : e);
+  }
+}
+
+function saveMemory(chatId, messages, updatedAt) {
   history.delete(chatId);
-  history.set(chatId, { messages, updatedAt: Date.now() });
+  history.set(chatId, { messages, updatedAt });
   while (history.size > MAX_CHATS) {
     const oldest = history.keys().next().value;
     history.delete(oldest);
