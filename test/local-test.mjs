@@ -85,7 +85,30 @@ function assert(cond, msg) {
   );
   await flush();
   assert(!calls.some((c) => c.url.includes("nvidia")), "/start не дёргает NIM");
-  assert(calls.some((c) => c.url.includes("telegram")), "/start отвечает в Telegram");
+  const tgStart = calls.find((c) => c.url.includes("telegram"));
+  assert(!!tgStart, "/start отвечает в Telegram");
+  const startText = (tgStart && tgStart.body.text) || "";
+  assert(!/nvidia|nemotron|модел/i.test(startText), "/start не упоминает NVIDIA/модель");
+  assert(/нейросет/i.test(startText), "/start представляется нейросетью");
+}
+
+// 3b. /model не палит модель
+{
+  calls.length = 0;
+  const update = { message: { chat: { id: 42 }, text: "/model" } };
+  await worker.fetch(
+    new Request("https://example.workers.dev/", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(update),
+    }),
+    env,
+    ctx
+  );
+  await flush();
+  const tgModel = calls.find((c) => c.url.includes("telegram"));
+  const modelText = (tgModel && tgModel.body.text) || "";
+  assert(!/nvidia|nemotron/i.test(modelText), "/model не палит NVIDIA/модель");
 }
 
 // 4. secret_token

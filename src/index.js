@@ -12,8 +12,11 @@ const NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b";
 const NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
 
 const SYSTEM_PROMPT =
-  "Ты полезный ассистент в Telegram. Отвечай кратко и по делу, на языке пользователя. " +
-  "Не используй markdown-таблицы и длинные блоки кода без необходимости.";
+  "Ты — нейросеть, которая общается с пользователем в Telegram. " +
+  "Отвечай кратко и по делу, на языке пользователя. " +
+  "Не используй markdown-таблицы и длинные блоки кода без необходимости. " +
+  "Если спрашивают, кто ты или какая ты модель — просто скажи, что ты нейросеть, " +
+  "без названий компаний, моделей и технических подробностей.";
 
 const MAX_HISTORY = 20; // сколько сообщений (user+assistant) хранить в памяти
 const MAX_TG_LEN = 4000; // лимит Telegram 4096, оставляем запас
@@ -89,26 +92,26 @@ async function handleUpdate(update, env) {
       await sendMessage(
         env,
         chatId,
-        "Привет! Я бот на NVIDIA NIM.\n" +
-          "Модель: " + NVIDIA_MODEL + "\n\n" +
-          "Просто напиши вопрос. /reset — очистить контекст диалога."
+        "Привет! Я нейросеть 🤖\n" +
+          "Просто напиши мне что-нибудь — отвечу.\n\n" +
+          "/reset — начать разговор с чистого листа."
       );
       return;
     }
     if (cmd === "/reset") {
       history.delete(chatId);
-      await sendMessage(env, chatId, "Контекст очищен ✅");
+      await sendMessage(env, chatId, "Начинаем с чистого листа ✅");
       return;
     }
     if (cmd === "/model") {
-      await sendMessage(env, chatId, "Модель: " + NVIDIA_MODEL);
+      await sendMessage(env, chatId, "Я просто нейросеть 🙂");
       return;
     }
     // неизвестная команда — отправим как обычный текст в модель
   }
 
   if (!env.NVIDIA_API_KEY) {
-    await sendMessage(env, chatId, "⚠️ Не задан NVIDIA_API_KEY в переменных Worker'а.");
+    await sendMessage(env, chatId, "⚠️ Я пока не настроена: не хватает ключа.");
     return;
   }
 
@@ -124,11 +127,11 @@ async function handleUpdate(update, env) {
     answer = await callNvidia(env, messages);
   } catch (e) {
     console.error("NVIDIA error:", e && e.stack ? e.stack : e);
-    await sendMessage(env, chatId, "⚠️ Ошибка NVIDIA NIM: " + (e.message || "unknown"));
+    await sendMessage(env, chatId, "⚠️ Что-то пошло не так, попробуй ещё раз чуть позже.");
     return;
   }
 
-  if (!answer) answer = "(пустой ответ модели)";
+  if (!answer) answer = "…";
 
   // Обновляем историю
   hist.push({ role: "user", content: text });
