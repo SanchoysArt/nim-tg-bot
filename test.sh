@@ -13,10 +13,10 @@ curl -s -m 20 "$URL/" ; echo
 echo "== setWebhook =="
 if [ -n "$SECRET" ]; then
   curl -s -m 20 "https://api.telegram.org/bot$TOKEN/setWebhook" \
-    -d "url=$URL/" -d "allowed_updates=[\"message\",\"edited_message\"]" -d "secret_token=$SECRET"; echo
+    -d "url=$URL/" -d "allowed_updates=[\"message\"]" -d "secret_token=$SECRET"; echo
 else
   curl -s -m 20 "https://api.telegram.org/bot$TOKEN/setWebhook" \
-    -d "url=$URL/" -d "allowed_updates=[\"message\",\"edited_message\"]"; echo
+    -d "url=$URL/" -d "allowed_updates=[\"message\"]"; echo
 fi
 
 echo "== getWebhookInfo =="
