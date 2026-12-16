@@ -19,11 +19,27 @@ const SYSTEM_PROMPT =
   "без названий компаний, моделей и технических подробностей.";
 
 const MAX_HISTORY = 20; // сколько сообщений (user+assistant) хранить в памяти
+const MAX_CHATS = 500; // сколько чатов держим в кэше (вытесняем самые старые)
+const HISTORY_TTL_MS = 6 * 60 * 60 * 1000; // контекст чата живёт 6 часов
 const MAX_TG_LEN = 4000; // лимит Telegram 4096, оставляем запас
-const NVIDIA_TIMEOUT_MS = 60000;
+const TG_CHUNK_DELAY_MS = 400; // Telegram: ~1 сообщение в секунду на чат
+const TG_RETRIES = 2; // повторы на 429/5xx при отправке в Telegram
 
-/** Простая in-memory история по chat_id (живёт, пока жив изолят Worker'а). */
+// waitUntil после ответа Telegram живёт ~30 с, поэтому 60 с на NIM не влезали.
+const NVIDIA_TIMEOUT_MS = 25000;
+const NVIDIA_RETRIES = 1; // один повтор на 429/5xx
+
+const MAX_SEEN_UPDATES = 500; // помним последние update_id для дедупликации
+
+/** chat_id -> { messages, updatedAt } (живёт, пока жив изолят Worker'а) */
 const history = new Map();
+
+/** chat_id -> Promise: сообщения одного чата обрабатываются строго по очереди */
+const chatQueues = new Map();
+
+/** update_id, которые уже приняли (Telegram повторяет доставку при сбоях) */
+const seenUpdates = new Set();
+const seenUpdatesOrder = [];
 
 export default {
   async fetch(request, env, ctx) {
@@ -33,7 +49,6 @@ export default {
       return json({
         ok: true,
         service: "nim-tg-bot",
-        model: NVIDIA_MODEL,
         webhook: url.pathname === "/" ? "POST /" : "POST " + url.pathname,
       });
     }
@@ -57,6 +72,14 @@ export default {
       return new Response("Bad Request", { status: 400 });
     }
 
+    // Telegram повторяет доставку, если не получил ответ; второй раз не отвечаем.
+    if (update && typeof update.update_id === "number") {
+      if (seenUpdates.has(update.update_id)) {
+        return new Response("OK", { status: 200 });
+      }
+      rememberUpdate(update.update_id);
+    }
+
     // Telegram ждёт быстрый 200, поэтому обработку отдаём в waitUntil.
     const task = handleUpdate(update, env).catch((e) => {
       console.error("handleUpdate error:", e && e.stack ? e.stack : e);
@@ -72,12 +95,17 @@ export default {
 };
 
 async function handleUpdate(update, env) {
-  const msg = update.message || update.edited_message;
+  // Правки сообщений (edited_message) игнорируем: иначе бот ответит второй раз.
+  const msg = update.message;
   if (!msg || !msg.chat) return;
 
   const chatId = msg.chat.id;
   const text = (msg.text || "").trim();
 
+  await withChatLock(chatId, () => handleMessage(env, chatId, msg, text));
+}
+
+async function handleMessage(env, chatId, msg, text) {
   if (!text) {
     if (msg.sticker || msg.photo || msg.voice) {
       await sendMessage(env, chatId, "Я понимаю только текст 🙂 Напиши вопрос словами.");
@@ -115,7 +143,7 @@ async function handleUpdate(update, env) {
     return;
   }
 
-  const hist = history.get(chatId) || [];
+  const hist = getHistory(chatId);
   const messages = [
     { role: "system", content: SYSTEM_PROMPT },
     ...hist,
@@ -131,20 +159,82 @@ async function handleUpdate(update, env) {
     return;
   }
 
-  if (!answer) answer = "…";
+  if (!answer) {
+    await sendMessage(env, chatId, "Не получилось сформулировать ответ, попробуй перефразировать 🙂");
+    return;
+  }
 
   // Обновляем историю
   hist.push({ role: "user", content: text });
   hist.push({ role: "assistant", content: answer });
   while (hist.length > MAX_HISTORY) hist.shift();
-  history.set(chatId, hist);
+  saveHistory(chatId, hist);
 
-  for (const chunk of splitMessage(answer, MAX_TG_LEN)) {
-    await sendMessage(env, chatId, chunk);
+  const chunks = splitMessage(answer, MAX_TG_LEN);
+  for (let i = 0; i < chunks.length; i++) {
+    if (i > 0) await sleep(TG_CHUNK_DELAY_MS);
+    const sent = await sendMessage(env, chatId, chunks[i]);
+    if (!sent) break; // дальше слать бессмысленно
+  }
+}
+
+/** Ставит задачи одного чата в очередь: без гонок в истории и дублей ответов. */
+function withChatLock(chatId, task) {
+  const prev = chatQueues.get(chatId) || Promise.resolve();
+  const run = prev.then(task, task);
+  const tail = run.catch(() => {});
+  chatQueues.set(chatId, tail);
+  tail.then(() => {
+    if (chatQueues.get(chatId) === tail) chatQueues.delete(chatId);
+  });
+  return run;
+}
+
+function rememberUpdate(id) {
+  seenUpdates.add(id);
+  seenUpdatesOrder.push(id);
+  while (seenUpdatesOrder.length > MAX_SEEN_UPDATES) {
+    seenUpdates.delete(seenUpdatesOrder.shift());
+  }
+}
+
+function getHistory(chatId) {
+  const entry = history.get(chatId);
+  if (!entry) return [];
+  if (Date.now() - entry.updatedAt > HISTORY_TTL_MS) {
+    history.delete(chatId);
+    return [];
+  }
+  // LRU: переставляем чат в конец Map, чтобы старые вытеснялись первыми.
+  history.delete(chatId);
+  history.set(chatId, entry);
+  return entry.messages;
+}
+
+function saveHistory(chatId, messages) {
+  history.delete(chatId);
+  history.set(chatId, { messages, updatedAt: Date.now() });
+  while (history.size > MAX_CHATS) {
+    const oldest = history.keys().next().value;
+    history.delete(oldest);
   }
 }
 
 async function callNvidia(env, messages) {
+  let lastError;
+  for (let attempt = 0; attempt <= NVIDIA_RETRIES; attempt++) {
+    try {
+      return await callNvidiaOnce(env, messages);
+    } catch (e) {
+      lastError = e;
+      if (!e || !e.retryable || attempt === NVIDIA_RETRIES) break;
+      await sleep(Math.min(e.retryAfterMs || 800, 3000));
+    }
+  }
+  throw lastError;
+}
+
+async function callNvidiaOnce(env, messages) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), NVIDIA_TIMEOUT_MS);
   try {
@@ -161,13 +251,18 @@ async function callNvidia(env, messages) {
         top_p: 0.95,
         max_tokens: 1024,
         stream: false,
+        // thinking выключаем: иначе reasoning съедает max_tokens и content пустеет
+        chat_template_kwargs: { enable_thinking: false },
       }),
       signal: controller.signal,
     });
 
     const raw = await res.text();
     if (!res.ok) {
-      throw new Error("HTTP " + res.status + ": " + raw.slice(0, 300));
+      const err = new Error("HTTP " + res.status + ": " + raw.slice(0, 300));
+      err.retryable = res.status === 429 || res.status >= 500;
+      err.retryAfterMs = parseRetryAfterMs(res.headers.get("Retry-After"));
+      throw err;
     }
     let data;
     try {
@@ -183,11 +278,11 @@ async function callNvidia(env, messages) {
   }
 }
 
-async function sendMessage(env, chatId, text) {
+async function sendMessage(env, chatId, text, attempt = 0) {
   const token = env.TELEGRAM_BOT_TOKEN;
   if (!token) {
     console.error("TELEGRAM_BOT_TOKEN не задан");
-    return;
+    return false;
   }
   const res = await fetch("https://api.telegram.org/bot" + token + "/sendMessage", {
     method: "POST",
@@ -198,8 +293,34 @@ async function sendMessage(env, chatId, text) {
       disable_web_page_preview: true,
     }),
   });
-  if (!res.ok) {
-    console.error("sendMessage failed:", res.status, (await res.text()).slice(0, 300));
+  if (res.ok) return true;
+
+  const raw = await res.text();
+  const canRetry = attempt < TG_RETRIES && (res.status === 429 || res.status >= 500);
+  if (canRetry) {
+    const retryAfterMs = parseTelegramRetryAfter(raw);
+    await sleep(Math.min(retryAfterMs || 1000, 5000));
+    return sendMessage(env, chatId, text, attempt + 1);
+  }
+  console.error("sendMessage failed:", res.status, raw.slice(0, 300));
+  return false;
+}
+
+function parseRetryAfterMs(value) {
+  if (!value) return 0;
+  const sec = Number(value);
+  if (Number.isFinite(sec)) return Math.max(0, sec * 1000);
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 0;
+}
+
+function parseTelegramRetryAfter(raw) {
+  try {
+    const data = JSON.parse(raw);
+    const sec = data && data.parameters && data.parameters.retry_after;
+    return typeof sec === "number" ? sec * 1000 : 0;
+  } catch {
+    return 0;
   }
 }
 
@@ -211,11 +332,21 @@ function splitMessage(text, limit) {
     let cut = rest.lastIndexOf("\n", limit);
     if (cut < limit * 0.5) cut = rest.lastIndexOf(" ", limit);
     if (cut < limit * 0.5) cut = limit;
+    // не разрезаем суррогатную пару (эмодзи) пополам — иначе Telegram ругается
+    if (cut > 0 && cut < rest.length) {
+      const code = rest.charCodeAt(cut - 1);
+      if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
+    }
+    if (cut <= 0) cut = limit;
     parts.push(rest.slice(0, cut));
     rest = rest.slice(cut).replace(/^\n/, "");
   }
   if (rest) parts.push(rest);
   return parts;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function json(obj, status = 200) {

@@ -5,19 +5,36 @@ import worker from "../src/index.js";
 const calls = [];
 const origFetch = globalThis.fetch;
 
-globalThis.fetch = async (url, init = {}) => {
-  const body = init.body ? JSON.parse(init.body) : null;
-  calls.push({ url: String(url), body });
+let tg429Once = false;
+let nim500Once = false;
 
-  if (String(url).includes("integrate.api.nvidia.com")) {
+const LONG_ANSWER = "a".repeat(3999) + "😀" + "b".repeat(2000);
+
+globalThis.fetch = async (url, init = {}) => {
+  const u = String(url);
+  const body = init.body ? JSON.parse(init.body) : null;
+  calls.push({ url: u, body });
+
+  if (u.includes("integrate.api.nvidia.com")) {
+    if (nim500Once) {
+      nim500Once = false;
+      return new Response("upstream boom", { status: 500 });
+    }
+    const last = body.messages[body.messages.length - 1];
+    const content = last.content === "LONG" ? LONG_ANSWER : "Привет из NIM! " + body.model;
     return new Response(
-      JSON.stringify({
-        choices: [{ message: { role: "assistant", content: "Привет из NIM! " + body.model } }],
-      }),
+      JSON.stringify({ choices: [{ message: { role: "assistant", content } }] }),
       { status: 200, headers: { "Content-Type": "application/json" } }
     );
   }
-  if (String(url).includes("api.telegram.org")) {
+  if (u.includes("api.telegram.org")) {
+    if (tg429Once) {
+      tg429Once = false;
+      return new Response(
+        JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 0 } }),
+        { status: 429 }
+      );
+    }
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   }
   return new Response("not mocked", { status: 500 });
@@ -39,55 +56,58 @@ function assert(cond, msg) {
   }
 }
 
+function post(update, extraEnv = {}, headers = {}) {
+  return worker.fetch(
+    new Request("https://example.workers.dev/", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(update),
+    }),
+    { ...env, ...extraEnv },
+    ctx
+  );
+}
+
+const nimCalls = () => calls.filter((c) => c.url.includes("nvidia"));
+const tgCalls = () => calls.filter((c) => c.url.includes("telegram"));
+
 // 1. GET health
 {
   const res = await worker.fetch(new Request("https://example.workers.dev/"), env, ctx);
-  const data = await res.json();
-  assert(res.status === 200 && data.model === "nvidia/nemotron-3.5-super-vl-120b-a12b", "GET health отдаёт модель");
+  const raw = await res.text();
+  assert(res.status === 200, "GET health -> 200");
+  assert(raw.includes("nim-tg-bot"), "health отвечает сервисом");
+  assert(!/nvidia|nemotron|"model"/i.test(raw), "health не палит модель");
 }
 
 // 2. Обычное сообщение -> NIM -> Telegram
 {
   calls.length = 0;
-  const update = { message: { chat: { id: 42 }, text: "Привет" } };
-  const res = await worker.fetch(
-    new Request("https://example.workers.dev/", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(update),
-    }),
-    env,
-    ctx
-  );
+  const res = await post({ message: { chat: { id: 42 }, text: "Привет" } });
   assert(res.status === 200, "POST update -> 200");
   await flush();
-  const nim = calls.find((c) => c.url.includes("nvidia"));
-  const tg = calls.find((c) => c.url.includes("telegram"));
+  const nim = nimCalls()[0];
+  const tg = tgCalls()[0];
   assert(!!nim, "вызван NVIDIA NIM");
   assert(nim && nim.body.model === "nvidia/nemotron-3.5-super-vl-120b-a12b", "модель захардкожена");
   assert(nim && nim.body.messages[1].content === "Привет", "текст пользователя ушёл в модель");
+  assert(
+    nim && nim.body.chat_template_kwargs && nim.body.chat_template_kwargs.enable_thinking === false,
+    "thinking выключен (content не пустеет)"
+  );
   assert(!!tg && tg.body.chat_id === 42, "ответ ушёл в Telegram");
   assert(tg && tg.body.text.includes("Привет из NIM!"), "текст ответа из NIM");
 }
 
-// 3. /start не вызывает NIM
+// 3. /start не вызывает NIM и не палит модель
 {
   calls.length = 0;
-  const update = { message: { chat: { id: 42 }, text: "/start" } };
-  await worker.fetch(
-    new Request("https://example.workers.dev/", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(update),
-    }),
-    env,
-    ctx
-  );
+  await post({ message: { chat: { id: 42 }, text: "/start" } });
   await flush();
   assert(!calls.some((c) => c.url.includes("nvidia")), "/start не дёргает NIM");
-  const tgStart = calls.find((c) => c.url.includes("telegram"));
-  assert(!!tgStart, "/start отвечает в Telegram");
+  const tgStart = tgCalls()[0];
   const startText = (tgStart && tgStart.body.text) || "";
+  assert(!!tgStart, "/start отвечает в Telegram");
   assert(!/nvidia|nemotron|модел/i.test(startText), "/start не упоминает NVIDIA/модель");
   assert(/нейросет/i.test(startText), "/start представляется нейросетью");
 }
@@ -95,35 +115,115 @@ function assert(cond, msg) {
 // 3b. /model не палит модель
 {
   calls.length = 0;
-  const update = { message: { chat: { id: 42 }, text: "/model" } };
-  await worker.fetch(
-    new Request("https://example.workers.dev/", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(update),
-    }),
-    env,
-    ctx
-  );
+  await post({ message: { chat: { id: 42 }, text: "/model" } });
   await flush();
-  const tgModel = calls.find((c) => c.url.includes("telegram"));
-  const modelText = (tgModel && tgModel.body.text) || "";
+  const modelText = (tgCalls()[0] && tgCalls()[0].body.text) || "";
   assert(!/nvidia|nemotron/i.test(modelText), "/model не палит NVIDIA/модель");
 }
 
 // 4. secret_token
 {
   calls.length = 0;
-  const res = await worker.fetch(
-    new Request("https://example.workers.dev/", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wrong" },
-      body: JSON.stringify({ message: { chat: { id: 1 }, text: "hi" } }),
-    }),
-    { ...env, TELEGRAM_SECRET: "s3cret" },
-    ctx
+  const res = await post(
+    { message: { chat: { id: 501 }, text: "hi" } },
+    { TELEGRAM_SECRET: "s3cret" },
+    { "X-Telegram-Bot-Api-Secret-Token": "wrong" }
   );
   assert(res.status === 403, "неверный secret -> 403");
+  await flush();
+  assert(calls.length === 0, "при неверном secret ничего не отправляется");
+
+  const okRes = await post(
+    { message: { chat: { id: 501 }, text: "/start" } },
+    { TELEGRAM_SECRET: "s3cret" },
+    { "X-Telegram-Bot-Api-Secret-Token": "s3cret" }
+  );
+  assert(okRes.status === 200, "верный secret -> 200");
+  await flush();
+  assert(tgCalls().length === 1, "верный secret пропускает апдейт");
+}
+
+// 5. Повторная доставка update_id не даёт второй ответ
+{
+  calls.length = 0;
+  const update = { update_id: 9001, message: { chat: { id: 601 }, text: "дубль" } };
+  await post(update);
+  await post(update);
+  await flush();
+  assert(nimCalls().length === 1, "повтор update_id не дёргает NIM второй раз");
+  assert(tgCalls().length === 1, "повтор update_id не отвечает дважды");
+}
+
+// 6. edited_message игнорируется (иначе бот отвечает на правку второй раз)
+{
+  calls.length = 0;
+  await post({ update_id: 9002, edited_message: { chat: { id: 602 }, text: "правка" } });
+  await flush();
+  assert(calls.length === 0, "edited_message игнорируется");
+}
+
+// 7. Два сообщения подряд в один чат обрабатываются по очереди (без гонок)
+{
+  calls.length = 0;
+  await post({ update_id: 9003, message: { chat: { id: 700 }, text: "первый" } });
+  await post({ update_id: 9004, message: { chat: { id: 700 }, text: "второй" } });
+  await flush();
+  const nim = nimCalls();
+  const tg = tgCalls();
+  assert(nim.length === 2, "оба сообщения дошли до NIM");
+  assert(nim[0].body.messages.at(-1).content === "первый", "первым обработан «первый»");
+  assert(nim[1].body.messages.at(-1).content === "второй", "вторым обработан «второй»");
+  assert(
+    nim[1].body.messages.some((m) => m.role === "assistant"),
+    "второй запрос видит ответ на первый"
+  );
+  assert(nim[1].body.messages.length === nim[0].body.messages.length + 2, "история выросла на пару сообщений");
+  assert(tg.length === 2 && tg[1].body.text.includes("Привет из NIM!"), "оба ответа доставлены");
+}
+
+// 8. NIM 500 -> один повтор
+{
+  calls.length = 0;
+  nim500Once = true;
+  await post({ update_id: 9005, message: { chat: { id: 800 }, text: "переживи 500" } });
+  await flush();
+  assert(nimCalls().length === 2, "NIM 500 -> повтор запроса");
+  const tg = tgCalls();
+  assert(tg.length === 1 && tg[0].body.text.includes("Привет из NIM!"), "после повтора ответ доставлен");
+}
+
+// 9. Telegram 429 -> повторная отправка
+{
+  calls.length = 0;
+  tg429Once = true;
+  await post({ update_id: 9006, message: { chat: { id: 801 }, text: "переживи 429" } });
+  await flush();
+  const tg = tgCalls();
+  assert(tg.length === 2, "Telegram 429 -> повтор отправки");
+  assert(tg[1].body.text.includes("Привет из NIM!"), "после повтора текст тот же");
+}
+
+// 10. Длинный ответ режется без потери текста и без разрыва эмодзи
+{
+  calls.length = 0;
+  await post({ update_id: 9007, message: { chat: { id: 802 }, text: "LONG" } });
+  await flush();
+  const tg = tgCalls();
+  assert(tg.length === 2, "длинный ответ порезан на 2 части");
+  assert(tg[0].body.text.length === 3999, "первая часть ровно по лимиту");
+  assert(tg[1].body.text.startsWith("😀"), "эмодзи не разрезан пополам");
+  assert(tg[0].body.text.isWellFormed() && tg[1].body.text.isWellFormed(), "части корректны по UTF-16");
+  assert(tg[0].body.text + tg[1].body.text === LONG_ANSWER, "текст не потерялся при нарезке");
+}
+
+// 11. Без ключа NIM бот честно сообщает о настройке
+{
+  calls.length = 0;
+  await post({ update_id: 9008, message: { chat: { id: 803 }, text: "без ключа" } }, { NVIDIA_API_KEY: "" });
+  await flush();
+  const tg = tgCalls();
+  assert(!calls.some((c) => c.url.includes("nvidia")), "без ключа NIM не вызывается");
+  assert(tg.length === 1 && /настроена/.test(tg[0].body.text), "без ключа бот сообщает о настройке");
 }
 
 globalThis.fetch = origFetch;

@@ -11,20 +11,26 @@ nvidia/nemotron-3.5-super-vl-120b-a12b
 ## Что умеет
 
 - Отвечает на любые текстовые сообщения через NIM.
-- В общении с пользователем бот представляется просто **нейросетью** — без упоминаний NVIDIA, названий моделей и технических подробностей.
-- Помнит контекст диалога (последние 20 сообщений, в памяти изолята Worker'а).
+- В общении с пользователем бот представляется просто **нейросетью** — без упоминаний NVIDIA, названий моделей и технических подробностей. Модель не палит и `GET /`.
+- Помнит контекст диалога: последние 20 сообщений, до 500 чатов, TTL 6 часов (в памяти изолята Worker'а).
+- Сообщения одного чата обрабатываются строго по очереди — история не перемешивается, дублей ответов нет.
+- Повторная доставка `update_id` от Telegram не приводит ко второму ответу.
+- Правки сообщений (`edited_message`) игнорируются, чтобы бот не отвечал на них заново.
+- Повторы при `429`/`5xx`: для Telegram учитывается `retry_after`, для NIM — `Retry-After`.
 - Команды: `/start`, `/help`, `/reset` (очистить контекст), `/model` (ответит «Я просто нейросеть 🙂»).
-- Длинные ответы режет на части под лимит Telegram 4096.
-- Опциональная проверка `secret_token` вебхука.
+- Длинные ответы режет на части под лимит Telegram 4096 (не разрывая эмодзи), с паузой между частями.
+- `reasoning` (thinking) у модели выключен: иначе он съедает `max_tokens` и `content` остаётся пустым.
+- Проверка `secret_token` вебхука (`TELEGRAM_SECRET`).
 
 ## Структура
 
 ```
 src/index.js          — весь код воркера (fetch handler + вызов NIM + Telegram)
-wrangler.toml         — конфиг Worker'а
-test/local-test.mjs   — локальный тест логики (без сети, мок fetch)
+scripts/deploy.mjs    — деплой через Cloudflare REST API (без wrangler и node_modules)
+wrangler.toml         — конфиг Worker'а (name, compatibility_date, observability)
+test/local-test.mjs   — локальные тесты логики (без сети, мок fetch)
 test.sh               — проверка задеплоенного воркера (health + setWebhook)
-.dev.vars.example     — пример секретов для локального запуска
+.dev.vars.example     — пример секретов для локального запуска и деплоя
 ```
 
 ## Переменные окружения (секреты)
@@ -33,83 +39,84 @@ test.sh               — проверка задеплоенного ворке
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | да | @BotFather |
 | `NVIDIA_API_KEY` | да | https://build.nvidia.com → API Keys (`nvapi-...`) |
-| `TELEGRAM_SECRET` | нет | любая строка; если задана — проверяется заголовок вебхука |
+| `TELEGRAM_SECRET` | **рекомендуется** | любая случайная строка; проверяется заголовок вебхука |
+
+Только для `scripts/deploy.mjs` (в `.dev.vars`, в воркер не уходят):
+
+| Имя | Зачем |
+|---|---|
+| `CLOUDFLARE_API_TOKEN` | токен с правом **Workers Scripts: Edit** |
+| `CLOUDFLARE_ACCOUNT_ID` | id аккаунта |
+| `WORKER_URL` | адрес воркера для `setWebhook` |
+
+`.dev.vars` в `.gitignore` — не коммить его.
 
 ---
 
-## Инструкция: деплой в Cloudflare (Dashboard, без CLI)
+## Быстрый деплой через API (без wrangler)
 
-### 1. Создай Worker
+Подходит для Termux/Android: нужен только Node 18+ и токен Cloudflare.
 
-1. Зайди в https://dash.cloudflare.com → **Workers & Pages** → **Create** → **Create Worker**.
-2. Имя: `nim-tg-bot` → **Deploy**.
-3. Открой **Edit code** (или **Quick edit**) и **удали всё**, что там есть.
-4. Вставь содержимое файла `src/index.js` из этого репозитория → **Deploy**.
+```bash
+cd nim-tg-bot
+cp .dev.vars.example .dev.vars   # впиши TELEGRAM_BOT_TOKEN, NVIDIA_API_KEY,
+                                 # TELEGRAM_SECRET, CLOUDFLARE_API_TOKEN,
+                                 # CLOUDFLARE_ACCOUNT_ID, WORKER_URL
+chmod 600 .dev.vars
+node scripts/deploy.mjs
+```
 
-> В Dashboard-редакторе код должен быть одним файлом-модулем с `export default { fetch(...) }` — наш `src/index.js` именно такой, импортов нет.
+Скрипт делает три шага:
 
-### 2. Добавь секреты
+1. загружает `src/index.js` как модуль воркера (multipart PUT);
+2. обновляет секреты `TELEGRAM_BOT_TOKEN`, `NVIDIA_API_KEY`, `TELEGRAM_SECRET`;
+3. вызывает `setWebhook` с `secret_token` и `allowed_updates=["message"]`, затем печатает `getWebhookInfo`.
 
-**Workers & Pages → nim-tg-bot → Settings → Variables and Secrets → Add**:
+Флаги:
 
-- `TELEGRAM_BOT_TOKEN` — токен бота (тип **Secret**)
-- `NVIDIA_API_KEY` — ключ NIM (тип **Secret**)
-- `TELEGRAM_SECRET` — по желанию (тип **Secret**)
+```bash
+node scripts/deploy.mjs --code-only          # только код, без секретов и вебхука
+node scripts/deploy.mjs --no-webhook         # код + секреты
+node scripts/deploy.mjs --url https://...    # перепрописать вебхук на другой адрес
+```
 
-Нажми **Deploy** после добавления.
+`name` и `compatibility_date` скрипт берёт из `wrangler.toml`, так что конфиг не дублируется.
 
-### 3. Пропиши вебхук Telegram
+---
 
-Адрес воркера: `https://nim-tg-bot.<твой-субдомен>.workers.dev`
+## Деплой через Dashboard (без CLI)
 
-В Termux:
+1. https://dash.cloudflare.com → **Workers & Pages** → **Create** → **Create Worker**.
+2. Имя: `nim-tg-bot` → **Deploy** → **Edit code** → удалить всё → вставить `src/index.js` → **Deploy**.
+   В Dashboard-редакторе код должен быть одним модулем с `export default { fetch(...) }` — наш файл именно такой, импортов нет.
+3. **Settings → Variables and Secrets → Add**: `TELEGRAM_BOT_TOKEN`, `NVIDIA_API_KEY`, `TELEGRAM_SECRET` (тип **Secret**) → **Deploy**.
+4. Вебхук:
 
 ```bash
 BOT_TOKEN="123456:ABC..."
 WORKER_URL="https://nim-tg-bot.<твой-субдомен>.workers.dev"
+SECRET="та же строка, что в TELEGRAM_SECRET"
 
 curl -s "https://api.telegram.org/bot$BOT_TOKEN/setWebhook" \
   -d "url=$WORKER_URL/" \
-  -d "allowed_updates=[\"message\",\"edited_message\"]"
+  -d "allowed_updates=[\"message\"]" \
+  -d "secret_token=$SECRET"
 ```
 
-Если задавал `TELEGRAM_SECRET`, добавь `-d "secret_token=$TELEGRAM_SECRET"`.
-
-Проверка:
-
-```bash
-curl -s "https://api.telegram.org/bot$BOT_TOKEN/getWebhookInfo"
-```
-
-Должно быть `"url": "https://nim-tg-bot....workers.dev/"` и `pending_update_count: 0`.
-
-### 4. Проверь
-
-- Открой `https://nim-tg-bot.<субдомен>.workers.dev/` в браузере — увидишь JSON с `"model": "nvidia/nemotron-3.5-super-vl-120b-a12b"`.
-- Напиши боту в Telegram `/start`, потом любой вопрос.
-
-Или из Termux:
-
-```bash
-./test.sh "https://nim-tg-bot.<субдомен>.workers.dev" "123456:ABC..."
-```
+Проверка: `curl -s "https://api.telegram.org/bot$BOT_TOKEN/getWebhookInfo"` — `url` на воркер, `pending_update_count: 0`, `last_error_message` нет.
 
 ---
 
-## Инструкция: деплой через Cloudflare Workspace / CLI
-
-Если у тебя есть Cloudflare API-токен (Workers Scripts: Edit) и аккаунт:
+## Деплой через wrangler
 
 ```bash
-cd nim-tg-bot
 npm install
 npx wrangler login          # или: export CLOUDFLARE_API_TOKEN=...
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put NVIDIA_API_KEY
+npx wrangler secret put TELEGRAM_SECRET
 npx wrangler deploy
 ```
-
-`wrangler deploy` сам напечатает URL воркера — подставь его в `setWebhook` (шаг 3).
 
 Локальный запуск:
 
@@ -118,18 +125,38 @@ cp .dev.vars.example .dev.vars   # впиши токены
 npx wrangler dev
 ```
 
+---
+
+## Проверка
+
+Открой `WORKER_URL` в браузере — увидишь health-JSON (модель там намеренно не показывается):
+
+```json
+{ "ok": true, "service": "nim-tg-bot", "webhook": "POST /" }
+```
+
+Напиши боту `/start`, потом любой вопрос. Или из Termux:
+
+```bash
+./test.sh "$WORKER_URL" "$BOT_TOKEN" "$SECRET"
+```
+
+`POST` без заголовка `X-Telegram-Bot-Api-Secret-Token` при заданном `TELEGRAM_SECRET` должен отдавать `403`.
+
 ## Локальные тесты
 
 ```bash
 node test/local-test.mjs
 ```
 
-Проверяет: health, вызов NIM с нужной моделью, ответ в Telegram, команды, secret_token.
+Покрыто: health без модели, вызов NIM с нужной моделью и `enable_thinking: false`, ответ в Telegram, команды, `secret_token`, дедупликация `update_id`, игнор `edited_message`, очередь сообщений одного чата, ретраи NIM `500` и Telegram `429`, нарезка длинного ответа без разрыва эмодзи, работа без ключа.
 
 ## Частые проблемы
 
-- **`Wrong response from the webhook: 404`** — вебхук указывает на старый/неверный URL. Повтори `setWebhook` с актуальным адресом воркера.
-- **`⚠️ Не задан NVIDIA_API_KEY`** — добавь секрет в Settings → Variables and Secrets и передеплой.
-- **`⚠️ Ошибка NVIDIA NIM: HTTP 401`** — неверный ключ NIM.
-- **`HTTP 404 ... model not found`** — модель недоступна на твоём аккаунте NIM; проверь список: `curl https://integrate.api.nvidia.com/v1/models`.
-- **Бот молчит** — проверь `getWebhookInfo` (`last_error_message`) и логи: Workers → nim-tg-bot → **Logs** (Real-time logs).
+- **`Wrong response from the webhook: 404`** — вебхук указывает на старый/неверный URL. Повтори `setWebhook` (или `node scripts/deploy.mjs --url ...`).
+- **`403 Forbidden` в логах Telegram** — в вебхуке не задан `secret_token` или он не совпадает с `TELEGRAM_SECRET` в воркере.
+- **`⚠️ Не задан NVIDIA_API_KEY`** — добавь секрет и передеплой.
+- **`⚠️ Что-то пошло не так`** — смотри логи: Workers → nim-tg-bot → **Logs**. Частые причины: `HTTP 401` (неверный ключ), `HTTP 404 model not found` (модель недоступна на аккаунте), `HTTP 429` (лимит).
+- **Бот молчит** — проверь `getWebhookInfo` (`last_error_message`) и Real-time logs воркера.
+- **Ответ «Не получилось сформулировать ответ»** — модель вернула пустой `content`; thinking у нас выключен, так что чаще это лимит `max_tokens` или отказ модели. Повтори вопрос.
+- **Долгие ответы обрываются** — `ctx.waitUntil` живёт около 30 с после ответа Telegram, поэтому таймаут NIM стоит 25 с; при более медленном NIM ответ может не дойти.
