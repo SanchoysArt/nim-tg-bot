@@ -1,0 +1,15 @@
+name = "nim-tg-bot"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+# Секреты НЕ пишем сюда. Задай их в Cloudflare:
+#   Dashboard -> Workers & Pages -> nim-tg-bot -> Settings -> Variables and Secrets
+#   (или через CLI: npx wrangler secret put TELEGRAM_BOT_TOKEN)
+#
+# Нужные переменные:
+#   TELEGRAM_BOT_TOKEN
+#   NVIDIA_API_KEY
+#   TELEGRAM_SECRET   (опционально, для проверки заголовка вебхука)
+
+[observability]
+enabled = true

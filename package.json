@@ -1,0 +1,15 @@
+{
+  "name": "nim-tg-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Telegram bot on Cloudflare Workers -> NVIDIA NIM (nvidia/nemotron-3.5-super-vl-120b-a12b)",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node test/local-test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
