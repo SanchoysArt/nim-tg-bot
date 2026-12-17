@@ -19,4 +19,4 @@ enabled = true
 #   npx wrangler kv namespace create BOT_KV
 [[kv_namespaces]]
 binding = "BOT_KV"
-id = "a5321582ca9c4b1cb942e9f73679ed11"
+id = "5344cc50ab53405eaa2c35791c8e8bf8"
