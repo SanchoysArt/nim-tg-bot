@@ -112,7 +112,7 @@ const tgActions = () => calls.filter((c) => c.url.includes("telegram") && c.url.
   const raw = await res.text();
   assert(res.status === 200, "GET health -> 200");
   assert(raw.includes("nim-tg-bot"), "health отвечает сервисом");
-  assert(/"version": "1\.3\.0"/.test(raw), "health отдаёт версию сборки");
+  assert(/"version": "1\.4\.0"/.test(raw), "health отдаёт версию сборки");
   assert(!/nvidia|nemotron|"model"/i.test(raw), "health не палит модель");
 }
 
@@ -386,6 +386,26 @@ const tgActions = () => calls.filter((c) => c.url.includes("telegram") && c.url.
   assert(parts.every((p) => p.startsWith("<pre><code") && p.endsWith("</code></pre>")), "каждая часть — цельный блок кода");
   assert(parts.join("").replace(/<[^>]+>/g, "").length >= 9000, "код не потерялся");
   assert(telegramHtmlToPlain("<b>&amp;тест</b>") === "&тест", "HTML -> plain для fallback");
+}
+
+// 19. Лимит: не больше 3 запросов в минуту на пользователя
+{
+  calls.length = 0;
+  for (let i = 1; i <= 4; i++) {
+    await post({ update_id: 9100 + i, message: { chat: { id: 930 }, text: "запрос " + i } });
+    await flush();
+  }
+  const nim = nimCalls();
+  const tg = tgCalls();
+  assert(nim.length === 3, "3 запроса ушли в модель, 4-й отсечён лимитом");
+  assert(tg.length === 4 && /Лимит/.test(tg[3].body.text), "4-й запрос получил ответ про лимит");
+  assert(!/Лимит/.test(tg[2].body.text), "третий запрос ещё проходит");
+
+  // У другого пользователя свой лимит
+  calls.length = 0;
+  await post({ update_id: 9110, message: { chat: { id: 931 }, text: "другой юзер" } });
+  await flush();
+  assert(nimCalls().length === 1, "лимит считается отдельно для каждого chat_id");
 }
 
 globalThis.fetch = origFetch;

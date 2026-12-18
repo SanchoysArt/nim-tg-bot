@@ -19,7 +19,7 @@ const NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b";
 const NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
 
 /** Версия сборки: видно в GET / — помогает понять, что именно задеплоено. */
-const BOT_VERSION = "1.3.0";
+const BOT_VERSION = "1.4.0";
 
 const HISTORY_KEY_PREFIX = "hist:"; // ключ в KV: hist:<chat_id>
 const HISTORY_KV_TTL = 21600; // 6 часов — столько же, сколько TTL в памяти
@@ -44,6 +44,11 @@ const TG_RETRIES = 2; // повторы на 429/5xx при отправке в 
 // waitUntil после ответа Telegram живёт ~30 с, поэтому 60 с на NIM не влезали.
 const NVIDIA_TIMEOUT_MS = 25000;
 const NVIDIA_RETRIES = 1; // один повтор на 429/5xx
+
+const RATE_LIMIT = 3; // запросов к модели на пользователя в минуту
+const RATE_WINDOW_MS = 60 * 1000;
+const RATE_KV_TTL = 120; // сек, чтобы ключ сам истёк после окна
+const rateBuckets = new Map(); // быстрый счётчик внутри изолята
 
 const MAX_SEEN_UPDATES = 500; // помним последние update_id для дедупликации
 
@@ -161,6 +166,16 @@ async function handleMessage(env, chatId, msg, text) {
     return;
   }
 
+  const limit = await consumeRateLimit(env, chatId);
+  if (!limit.allowed) {
+    await sendMessage(
+      env,
+      chatId,
+      "⏳ Лимит — " + RATE_LIMIT + " запроса в минуту. Попробуй ещё раз через " + limit.retryAfterSec + " с."
+    );
+    return;
+  }
+
   const stopTyping = startTyping(env, chatId);
   try {
     const hist = await getHistory(env, chatId);
@@ -226,6 +241,49 @@ function rememberUpdate(id) {
   while (seenUpdatesOrder.length > MAX_SEEN_UPDATES) {
     seenUpdates.delete(seenUpdatesOrder.shift());
   }
+}
+
+/**
+ * Лимит запросов к модели: RATE_LIMIT штук в минуту на chat_id.
+ * Счётчик — окно по номеру минуты: rl:<chat_id>:<bucket>. Внутри изолята
+ * быстро через Map, между изолятами — через KV (BOT_KV). Без KV работает
+ * только память изолята.
+ */
+async function consumeRateLimit(env, chatId) {
+  const now = Date.now();
+  const bucket = Math.floor(now / RATE_WINDOW_MS);
+  const key = "rl:" + chatId + ":" + bucket;
+  const retryAfterSec = Math.max(1, Math.ceil(((bucket + 1) * RATE_WINDOW_MS - now) / 1000));
+
+  let count = rateBuckets.get(key) || 0;
+  if (env.BOT_KV) {
+    try {
+      const stored = await env.BOT_KV.get(key);
+      const kvCount = Number(stored) || 0;
+      if (kvCount > count) count = kvCount;
+    } catch (e) {
+      console.error("KV rate limit get failed:", e && e.message ? e.message : e);
+    }
+  }
+
+  if (count >= RATE_LIMIT) return { allowed: false, retryAfterSec: retryAfterSec };
+
+  const next = count + 1;
+  rateBuckets.set(key, next);
+  // Чистим счётчики прошлых минут, чтобы Map не рос бесконечно.
+  if (rateBuckets.size > MAX_CHATS * 4) {
+    for (const k of rateBuckets.keys()) {
+      if (!k.endsWith(":" + bucket)) rateBuckets.delete(k);
+    }
+  }
+  if (env.BOT_KV) {
+    try {
+      await env.BOT_KV.put(key, String(next), { expirationTtl: RATE_KV_TTL });
+    } catch (e) {
+      console.error("KV rate limit put failed:", e && e.message ? e.message : e);
+    }
+  }
+  return { allowed: true, retryAfterSec: retryAfterSec };
 }
 
 /**
