@@ -18,14 +18,18 @@ nvidia/nemotron-3.5-super-vl-120b-a12b
 - Правки сообщений (`edited_message`) игнорируются, чтобы бот не отвечал на них заново.
 - Повторы при `429`/`5xx`: для Telegram учитывается `retry_after`, для NIM — `Retry-After`.
 - Команды: `/start`, `/help`, `/reset` (очистить контекст), `/model` (ответит «Я просто нейросеть 🙂»).
-- Длинные ответы режет на части под лимит Telegram 4096 (не разрывая эмодзи), с паузой между частями.
+- Оформляет ответы модели: **жирный**, *курсив*, `инлайн-код`, зачёркнутый текст, ссылки, цитаты и блоки кода. Markdown модели конвертируется в HTML-разметку Telegram (`src/telegram-format.js`).
+- Блоки кода приходят как `<pre><code>` — копируются одним тапом в клиенте Telegram; под ответом с коротким кодом (до 256 символов) появляется кнопка **📋 Скопировать код** (`copy_text`).
+- Пока модель думает, у бота статус **«печатает…»**: `sendChatAction` повторяется каждые 4 с (статус в Telegram живёт ~5 с).
+- Длинные ответы режет на части под лимит Telegram 4096 (не разрывая эмодзи и HTML-теги), с паузой между частями.
 - `reasoning` (thinking) у модели выключен: иначе он съедает `max_tokens` и `content` остаётся пустым.
 - Проверка `secret_token` вебхука (`TELEGRAM_SECRET`).
 
 ## Структура
 
 ```
-src/index.js          — весь код воркера (fetch handler + вызов NIM + Telegram)
+src/index.js          — код воркера (fetch handler + вызов NIM + Telegram)
+src/telegram-format.js — Markdown → HTML Telegram, безопасная нарезка, кнопка copy_text
 scripts/deploy.mjs    — деплой через Cloudflare REST API (без wrangler и node_modules)
 wrangler.toml         — конфиг Worker'а (name, compatibility_date, observability)
 test/local-test.mjs   — локальные тесты логики (без сети, мок fetch)

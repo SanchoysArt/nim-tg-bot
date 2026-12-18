@@ -8,11 +8,18 @@
  *   TELEGRAM_SECRET     - (опционально) secret_token для setWebhook
  */
 
+import {
+  markdownToTelegramHtml,
+  splitTelegramHtml,
+  telegramHtmlToPlain,
+  buildCopyMarkup,
+} from "./telegram-format.js";
+
 const NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b";
 const NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
 
 /** Версия сборки: видно в GET / — помогает понять, что именно задеплоено. */
-const BOT_VERSION = "1.2.0";
+const BOT_VERSION = "1.3.0";
 
 const HISTORY_KEY_PREFIX = "hist:"; // ключ в KV: hist:<chat_id>
 const HISTORY_KV_TTL = 21600; // 6 часов — столько же, сколько TTL в памяти
@@ -20,7 +27,10 @@ const HISTORY_KV_TTL = 21600; // 6 часов — столько же, скол�
 const SYSTEM_PROMPT =
   "Ты — нейросеть, которая общается с пользователем в Telegram. " +
   "Отвечай кратко и по делу, на языке пользователя. " +
-  "Не используй markdown-таблицы и длинные блоки кода без необходимости. " +
+  "Оформляй ответы в Markdown: код, команды, конфиги и файлы — в блоках ``` с указанием языка " +
+  "(```python, ```bash и т.п.), иначе по просьбе пользователя; ключевые слова — **жирным**, " +
+  "пояснения — *курсивом*, имена функций и команд — `в строке`, цитаты — через >. " +
+  "Markdown-таблицы не используй. Не оборачивай в код обычный текст. " +
   "Если спрашивают, кто ты или какая ты модель — просто скажи, что ты нейросеть, " +
   "без названий компаний, моделей и технических подробностей.";
 
@@ -151,38 +161,50 @@ async function handleMessage(env, chatId, msg, text) {
     return;
   }
 
-  const hist = await getHistory(env, chatId);
-  const messages = [
-    { role: "system", content: SYSTEM_PROMPT },
-    ...hist,
-    { role: "user", content: text },
-  ];
-
-  let answer;
+  const stopTyping = startTyping(env, chatId);
   try {
-    answer = await callNvidia(env, messages);
-  } catch (e) {
-    console.error("NVIDIA error:", e && e.stack ? e.stack : e);
-    await sendMessage(env, chatId, "⚠️ Что-то пошло не так, попробуй ещё раз чуть позже.");
-    return;
-  }
+    const hist = await getHistory(env, chatId);
+    const messages = [
+      { role: "system", content: SYSTEM_PROMPT },
+      ...hist,
+      { role: "user", content: text },
+    ];
 
-  if (!answer) {
-    await sendMessage(env, chatId, "Не получилось сформулировать ответ, попробуй перефразировать 🙂");
-    return;
-  }
+    let answer;
+    try {
+      answer = await callNvidia(env, messages);
+    } catch (e) {
+      console.error("NVIDIA error:", e && e.stack ? e.stack : e);
+      await sendMessage(env, chatId, "⚠️ Что-то пошло не так, попробуй ещё раз чуть позже.");
+      return;
+    }
 
-  // Обновляем историю
-  hist.push({ role: "user", content: text });
-  hist.push({ role: "assistant", content: answer });
-  while (hist.length > MAX_HISTORY) hist.shift();
-  await saveHistory(env, chatId, hist);
+    if (!answer) {
+      await sendMessage(env, chatId, "Не получилось сформулировать ответ, попробуй перефразировать 🙂");
+      return;
+    }
 
-  const chunks = splitMessage(answer, MAX_TG_LEN);
-  for (let i = 0; i < chunks.length; i++) {
-    if (i > 0) await sleep(TG_CHUNK_DELAY_MS);
-    const sent = await sendMessage(env, chatId, chunks[i]);
-    if (!sent) break; // дальше слать бессмысленно
+    // Обновляем историю (храним исходный Markdown, а не HTML)
+    hist.push({ role: "user", content: text });
+    hist.push({ role: "assistant", content: answer });
+    while (hist.length > MAX_HISTORY) hist.shift();
+    await saveHistory(env, chatId, hist);
+
+    // Markdown ответа -> HTML Telegram: блоки кода копируются тапом,
+    // жирный/курсив/ссылки/цитаты отображаются нативно.
+    const html = markdownToTelegramHtml(answer);
+    const chunks = splitTelegramHtml(html, MAX_TG_LEN);
+    const copyMarkup = buildCopyMarkup(answer);
+    for (let i = 0; i < chunks.length; i++) {
+      if (i > 0) await sleep(TG_CHUNK_DELAY_MS);
+      const sent = await sendMessage(env, chatId, chunks[i], {
+        html: true,
+        reply_markup: i === 0 ? copyMarkup : undefined,
+      });
+      if (!sent) break; // дальше слать бессмысленно
+    }
+  } finally {
+    stopTyping();
   }
 }
 
@@ -329,29 +351,71 @@ async function callNvidiaOnce(env, messages) {
   }
 }
 
-async function sendMessage(env, chatId, text, attempt = 0) {
+/**
+ * «печатает…» держится в Telegram ~5 с, поэтому обновляем его каждые 4 с,
+ * пока модель думает (ответ может идти до 25 с). Возвращает функцию остановки.
+ */
+function startTyping(env, chatId) {
+  sendChatAction(env, chatId, "typing");
+  const timer = setInterval(() => sendChatAction(env, chatId, "typing"), 4000);
+  return () => clearInterval(timer);
+}
+
+async function sendChatAction(env, chatId, action) {
+  const token = env.TELEGRAM_BOT_TOKEN;
+  if (!token) return;
+  try {
+    await fetch("https://api.telegram.org/bot" + token + "/sendChatAction", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, action }),
+    });
+  } catch (e) {
+    console.error("sendChatAction failed:", e && e.message ? e.message : e);
+  }
+}
+
+/**
+ * options.html   — text уже в HTML Telegram (не конвертировать повторно)
+ * options.plain  — отправить как обычный текст без parse_mode
+ * options.reply_markup — клавиатура/кнопка под сообщением
+ */
+async function sendMessage(env, chatId, text, options = {}, attempt = 0) {
   const token = env.TELEGRAM_BOT_TOKEN;
   if (!token) {
     console.error("TELEGRAM_BOT_TOKEN не задан");
     return false;
   }
+  const opts = options || {};
+  const outgoing = opts.plain ? String(text) : opts.html ? String(text) : markdownToTelegramHtml(text);
+  const payload = {
+    chat_id: chatId,
+    text: outgoing,
+    disable_web_page_preview: true,
+  };
+  if (!opts.plain) payload.parse_mode = "HTML";
+  if (opts.reply_markup) payload.reply_markup = opts.reply_markup;
+
   const res = await fetch("https://api.telegram.org/bot" + token + "/sendMessage", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text,
-      disable_web_page_preview: true,
-    }),
+    body: JSON.stringify(payload),
   });
   if (res.ok) return true;
 
   const raw = await res.text();
+
+  // Telegram не принял HTML-разметку -> шлём тот же текст без parse_mode.
+  if (!opts.plain && res.status === 400 && /parse|entity|html/i.test(raw)) {
+    console.error("sendMessage HTML rejected, fallback to plain:", raw.slice(0, 200));
+    return sendMessage(env, chatId, telegramHtmlToPlain(outgoing), { ...opts, plain: true }, attempt);
+  }
+
   const canRetry = attempt < TG_RETRIES && (res.status === 429 || res.status >= 500);
   if (canRetry) {
     const retryAfterMs = parseTelegramRetryAfter(raw);
     await sleep(Math.min(retryAfterMs || 1000, 5000));
-    return sendMessage(env, chatId, text, attempt + 1);
+    return sendMessage(env, chatId, text, options, attempt + 1);
   }
   console.error("sendMessage failed:", res.status, raw.slice(0, 300));
   return false;
@@ -373,27 +437,6 @@ function parseTelegramRetryAfter(raw) {
   } catch {
     return 0;
   }
-}
-
-function splitMessage(text, limit) {
-  if (text.length <= limit) return [text];
-  const parts = [];
-  let rest = text;
-  while (rest.length > limit) {
-    let cut = rest.lastIndexOf("\n", limit);
-    if (cut < limit * 0.5) cut = rest.lastIndexOf(" ", limit);
-    if (cut < limit * 0.5) cut = limit;
-    // не разрезаем суррогатную пару (эмодзи) пополам — иначе Telegram ругается
-    if (cut > 0 && cut < rest.length) {
-      const code = rest.charCodeAt(cut - 1);
-      if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
-    }
-    if (cut <= 0) cut = limit;
-    parts.push(rest.slice(0, cut));
-    rest = rest.slice(cut).replace(/^\n/, "");
-  }
-  if (rest) parts.push(rest);
-  return parts;
 }
 
 function sleep(ms) {
