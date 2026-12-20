@@ -19,20 +19,10 @@ const NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b";
 const NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
 
 /** Версия сборки: видно в GET / — помогает понять, что именно задеплоено. */
-const BOT_VERSION = "1.4.0";
+const BOT_VERSION = "1.4.1";
 
 const HISTORY_KEY_PREFIX = "hist:"; // ключ в KV: hist:<chat_id>
 const HISTORY_KV_TTL = 21600; // 6 часов — столько же, сколько TTL в памяти
-
-const SYSTEM_PROMPT =
-  "Ты — нейросеть, которая общается с пользователем в Telegram. " +
-  "Отвечай кратко и по делу, на языке пользователя. " +
-  "Оформляй ответы в Markdown: код, команды, конфиги и файлы — в блоках ``` с указанием языка " +
-  "(```python, ```bash и т.п.), иначе по просьбе пользователя; ключевые слова — **жирным**, " +
-  "пояснения — *курсивом*, имена функций и команд — `в строке`, цитаты — через >. " +
-  "Markdown-таблицы не используй. Не оборачивай в код обычный текст. " +
-  "Если спрашивают, кто ты или какая ты модель — просто скажи, что ты нейросеть, " +
-  "без названий компаний, моделей и технических подробностей.";
 
 const MAX_HISTORY = 20; // сколько сообщений (user+assistant) хранить в памяти
 const MAX_CHATS = 500; // сколько чатов держим в кэше (вытесняем самые старые)
@@ -180,7 +170,6 @@ async function handleMessage(env, chatId, msg, text) {
   try {
     const hist = await getHistory(env, chatId);
     const messages = [
-      { role: "system", content: SYSTEM_PROMPT },
       ...hist,
       { role: "user", content: text },
     ];

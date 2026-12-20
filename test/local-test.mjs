@@ -112,7 +112,7 @@ const tgActions = () => calls.filter((c) => c.url.includes("telegram") && c.url.
   const raw = await res.text();
   assert(res.status === 200, "GET health -> 200");
   assert(raw.includes("nim-tg-bot"), "health отвечает сервисом");
-  assert(/"version": "1\.4\.0"/.test(raw), "health отдаёт версию сборки");
+  assert(/"version": "1\.4\.1"/.test(raw), "health отдаёт версию сборки");
   assert(!/nvidia|nemotron|"model"/i.test(raw), "health не палит модель");
 }
 
@@ -126,7 +126,8 @@ const tgActions = () => calls.filter((c) => c.url.includes("telegram") && c.url.
   const tg = tgCalls()[0];
   assert(!!nim, "вызван NVIDIA NIM");
   assert(nim && nim.body.model === "nvidia/nemotron-3.5-super-vl-120b-a12b", "модель захардкожена");
-  assert(nim && nim.body.messages[1].content === "Привет", "текст пользователя ушёл в модель");
+  assert(nim && nim.body.messages[0].content === "Привет", "текст пользователя ушёл в модель");
+  assert(nim && !nim.body.messages.some((m) => m.role === "system"), "системного промпта нет");
   assert(
     nim && nim.body.chat_template_kwargs && nim.body.chat_template_kwargs.enable_thinking === false,
     "thinking выключен (content не пустеет)"
