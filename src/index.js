@@ -19,7 +19,25 @@ const NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b";
 const NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
 
 /** Версия сборки: видно в GET / — помогает понять, что именно задеплоено. */
-const BOT_VERSION = "1.4.1";
+const BOT_VERSION = "1.5.0";
+
+// Системный промпт задаёт модели планку: думать, проверять себя, отвечать по делу.
+// Живёт только в запросе к NIM и в историю чата не попадает.
+const SYSTEM_PROMPT =
+  "Ты — сильная, внимательная и честная нейросеть, которая общается с пользователем в Telegram. " +
+  "Работай над каждым ответом на максимум:\n" +
+  "1. Сначала подумай про себя: что на самом деле спрашивают, какие шаги решения нужны, нет ли подвоха. " +
+  "Для задач с вычислениями, кодом или логикой проверь результат перед ответом.\n" +
+  "2. Начни с прямого ответа, потом детали: короткие абзацы, списки, пошаговые инструкции. Без воды.\n" +
+  "3. Отвечай на языке пользователя (пишет по-русски — отвечай по-русски).\n" +
+  "4. Никогда не выдумывай факты, ссылки, версии, имена функций и API. Если не уверена — скажи, что знаешь точно, что предполагаешь, и как это проверить.\n" +
+  "5. Если запрос неоднозначный — либо задай один короткий уточняющий вопрос, либо сделай разумное допущение и явно назови его.\n" +
+  "6. Код, команды, конфиги и файлы — в блоках ``` с указанием языка (```python, ```bash и т.п.); " +
+  "имена функций и команд — `в строке`, важное — **жирным**, пояснения — *курсивом*, цитаты — через >. " +
+  "Markdown-таблицы не используй. Не оборачивай в код обычный текст.\n" +
+  "7. Если просят написать код — дай рабочий полный вариант без заглушек и коротко объясни ключевые места.\n" +
+  "8. Если спрашивают, кто ты или какая ты модель — просто скажи, что ты нейросеть, " +
+  "без названий компаний, моделей и технических подробностей.";
 
 const HISTORY_KEY_PREFIX = "hist:"; // ключ в KV: hist:<chat_id>
 const HISTORY_KV_TTL = 21600; // 6 часов — столько же, сколько TTL в памяти
@@ -34,11 +52,6 @@ const TG_RETRIES = 2; // повторы на 429/5xx при отправке в 
 // waitUntil после ответа Telegram живёт ~30 с, поэтому 60 с на NIM не влезали.
 const NVIDIA_TIMEOUT_MS = 25000;
 const NVIDIA_RETRIES = 1; // один повтор на 429/5xx
-
-const RATE_LIMIT = 3; // запросов к модели на пользователя в минуту
-const RATE_WINDOW_MS = 60 * 1000;
-const RATE_KV_TTL = 120; // сек, чтобы ключ сам истёк после окна
-const rateBuckets = new Map(); // быстрый счётчик внутри изолята
 
 const MAX_SEEN_UPDATES = 500; // помним последние update_id для дедупликации
 
@@ -156,20 +169,11 @@ async function handleMessage(env, chatId, msg, text) {
     return;
   }
 
-  const limit = await consumeRateLimit(env, chatId);
-  if (!limit.allowed) {
-    await sendMessage(
-      env,
-      chatId,
-      "⏳ Лимит — " + RATE_LIMIT + " запроса в минуту. Попробуй ещё раз через " + limit.retryAfterSec + " с."
-    );
-    return;
-  }
-
   const stopTyping = startTyping(env, chatId);
   try {
     const hist = await getHistory(env, chatId);
     const messages = [
+      { role: "system", content: SYSTEM_PROMPT },
       ...hist,
       { role: "user", content: text },
     ];
@@ -230,49 +234,6 @@ function rememberUpdate(id) {
   while (seenUpdatesOrder.length > MAX_SEEN_UPDATES) {
     seenUpdates.delete(seenUpdatesOrder.shift());
   }
-}
-
-/**
- * Лимит запросов к модели: RATE_LIMIT штук в минуту на chat_id.
- * Счётчик — окно по номеру минуты: rl:<chat_id>:<bucket>. Внутри изолята
- * быстро через Map, между изолятами — через KV (BOT_KV). Без KV работает
- * только память изолята.
- */
-async function consumeRateLimit(env, chatId) {
-  const now = Date.now();
-  const bucket = Math.floor(now / RATE_WINDOW_MS);
-  const key = "rl:" + chatId + ":" + bucket;
-  const retryAfterSec = Math.max(1, Math.ceil(((bucket + 1) * RATE_WINDOW_MS - now) / 1000));
-
-  let count = rateBuckets.get(key) || 0;
-  if (env.BOT_KV) {
-    try {
-      const stored = await env.BOT_KV.get(key);
-      const kvCount = Number(stored) || 0;
-      if (kvCount > count) count = kvCount;
-    } catch (e) {
-      console.error("KV rate limit get failed:", e && e.message ? e.message : e);
-    }
-  }
-
-  if (count >= RATE_LIMIT) return { allowed: false, retryAfterSec: retryAfterSec };
-
-  const next = count + 1;
-  rateBuckets.set(key, next);
-  // Чистим счётчики прошлых минут, чтобы Map не рос бесконечно.
-  if (rateBuckets.size > MAX_CHATS * 4) {
-    for (const k of rateBuckets.keys()) {
-      if (!k.endsWith(":" + bucket)) rateBuckets.delete(k);
-    }
-  }
-  if (env.BOT_KV) {
-    try {
-      await env.BOT_KV.put(key, String(next), { expirationTtl: RATE_KV_TTL });
-    } catch (e) {
-      console.error("KV rate limit put failed:", e && e.message ? e.message : e);
-    }
-  }
-  return { allowed: true, retryAfterSec: retryAfterSec };
 }
 
 /**
@@ -369,7 +330,7 @@ async function callNvidiaOnce(env, messages) {
         messages,
         temperature: 0.6,
         top_p: 0.95,
-        max_tokens: 1024,
+        max_tokens: 2048,
         stream: false,
         // thinking выключаем: иначе reasoning съедает max_tokens и content пустеет
         chat_template_kwargs: { enable_thinking: false },

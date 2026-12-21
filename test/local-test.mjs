@@ -112,7 +112,7 @@ const tgActions = () => calls.filter((c) => c.url.includes("telegram") && c.url.
   const raw = await res.text();
   assert(res.status === 200, "GET health -> 200");
   assert(raw.includes("nim-tg-bot"), "health отвечает сервисом");
-  assert(/"version": "1\.4\.1"/.test(raw), "health отдаёт версию сборки");
+  assert(/"version": "1\.5\.0"/.test(raw), "health отдаёт версию сборки");
   assert(!/nvidia|nemotron|"model"/i.test(raw), "health не палит модель");
 }
 
@@ -126,8 +126,14 @@ const tgActions = () => calls.filter((c) => c.url.includes("telegram") && c.url.
   const tg = tgCalls()[0];
   assert(!!nim, "вызван NVIDIA NIM");
   assert(nim && nim.body.model === "nvidia/nemotron-3.5-super-vl-120b-a12b", "модель захардкожена");
-  assert(nim && nim.body.messages[0].content === "Привет", "текст пользователя ушёл в модель");
-  assert(nim && !nim.body.messages.some((m) => m.role === "system"), "системного промпта нет");
+  assert(nim && nim.body.messages[0].role === "system", "системный промпт ушёл первым сообщением");
+  assert(
+    nim && /нейросеть/.test(nim.body.messages[0].content) && nim.body.messages[0].content.length > 200,
+    "системный промпт содержит инструкции"
+  );
+  const lastMsg = nim && nim.body.messages[nim.body.messages.length - 1];
+  assert(lastMsg && lastMsg.role === "user" && lastMsg.content === "Привет", "текст пользователя ушёл в модель");
+  assert(nim && nim.body.max_tokens === 2048, "max_tokens увеличен до 2048");
   assert(
     nim && nim.body.chat_template_kwargs && nim.body.chat_template_kwargs.enable_thinking === false,
     "thinking выключен (content не пустеет)"
@@ -389,24 +395,23 @@ const tgActions = () => calls.filter((c) => c.url.includes("telegram") && c.url.
   assert(telegramHtmlToPlain("<b>&amp;тест</b>") === "&тест", "HTML -> plain для fallback");
 }
 
-// 19. Лимит: не больше 3 запросов в минуту на пользователя
+// 19. Нет лимита на число сообщений в минуту
 {
   calls.length = 0;
-  for (let i = 1; i <= 4; i++) {
+  const putsBefore = kvPuts.length;
+  for (let i = 1; i <= 6; i++) {
     await post({ update_id: 9100 + i, message: { chat: { id: 930 }, text: "запрос " + i } });
     await flush();
   }
   const nim = nimCalls();
   const tg = tgCalls();
-  assert(nim.length === 3, "3 запроса ушли в модель, 4-й отсечён лимитом");
-  assert(tg.length === 4 && /Лимит/.test(tg[3].body.text), "4-й запрос получил ответ про лимит");
-  assert(!/Лимит/.test(tg[2].body.text), "третий запрос ещё проходит");
-
-  // У другого пользователя свой лимит
-  calls.length = 0;
-  await post({ update_id: 9110, message: { chat: { id: 931 }, text: "другой юзер" } });
-  await flush();
-  assert(nimCalls().length === 1, "лимит считается отдельно для каждого chat_id");
+  assert(nim.length === 6, "все 6 сообщений подряд ушли в модель");
+  assert(tg.length === 6, "на все 6 сообщений пришёл ответ");
+  assert(tg.every((c) => !/Лимит/i.test(c.body.text)), "бот не отвечает про лимит");
+  assert(
+    kvPuts.slice(putsBefore).every((p) => !String(p.key).startsWith("rl:")),
+    "счётчик лимита в KV больше не пишется"
+  );
 }
 
 globalThis.fetch = origFetch;
