@@ -112,7 +112,7 @@ const tgActions = () => calls.filter((c) => c.url.includes("telegram") && c.url.
   const raw = await res.text();
   assert(res.status === 200, "GET health -> 200");
   assert(raw.includes("nim-tg-bot"), "health отвечает сервисом");
-  assert(/"version": "1\.5\.0"/.test(raw), "health отдаёт версию сборки");
+  assert(/"version": "1\.6\.0"/.test(raw), "health отдаёт версию сборки");
   assert(!/nvidia|nemotron|"model"/i.test(raw), "health не палит модель");
 }
 
@@ -126,10 +126,10 @@ const tgActions = () => calls.filter((c) => c.url.includes("telegram") && c.url.
   const tg = tgCalls()[0];
   assert(!!nim, "вызван NVIDIA NIM");
   assert(nim && nim.body.model === "nvidia/nemotron-3.5-super-vl-120b-a12b", "модель захардкожена");
-  assert(nim && nim.body.messages[0].role === "system", "системный промпт ушёл первым сообщением");
+  assert(nim && nim.body.messages[0].role === "user" && nim.body.messages[0].content === "Привет", "первое сообщение — реплика пользователя");
   assert(
-    nim && /нейросеть/.test(nim.body.messages[0].content) && nim.body.messages[0].content.length > 200,
-    "системный промпт содержит инструкции"
+    nim && !nim.body.messages.some((m) => m.role === "system"),
+    "системный промпт не отправляется"
   );
   const lastMsg = nim && nim.body.messages[nim.body.messages.length - 1];
   assert(lastMsg && lastMsg.role === "user" && lastMsg.content === "Привет", "текст пользователя ушёл в модель");
